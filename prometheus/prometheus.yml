@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Prometheus is used as a STORAGE backend only.
+# Alloy handles scraping and sends metrics via remote_write.
+# Tempo also writes service graph metrics via remote_write.
+#
+# NOTE: The following flags are set in docker-compose.yml:
+#   --enable-feature=exemplar-storage   (stores exemplar data from metrics)
+#   --web.enable-remote-write-receiver  (allows Alloy/Tempo to push metrics)
+
+scrape_configs:
+  # Self-monitoring: scrape Prometheus itself
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Scrape Alloy's own metrics for pipeline health monitoring
+  - job_name: "alloy"
+    static_configs:
+      - targets: ["alloy:12345"]

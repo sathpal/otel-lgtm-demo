@@ -1,0 +1,116 @@
+// ============================================================================
+// Grafana Alloy Configuration
+// ============================================================================
+//
+// Alloy is the unified telemetry collector that sits between the Java app
+// and the storage backends. It receives all three signal types (traces, logs,
+// metrics) and routes each to the appropriate backend.
+//
+// SIGNAL FLOW:
+//
+//   Java App (OTel Agent)
+//     ├── Traces (OTLP/gRPC :4317)  ──────────────────────────────┐
+//     ├── Logs   (OTLP/gRPC :4317)  ──────────────────────────┐   │
+//     └── Metrics (/actuator/prometheus) ── prometheus.scrape  │   │
+//                                                              │   │
+//   Alloy routes:                                              │   │
+//     logs   ──► otelcol.exporter.loki   ──► loki.write   ──► Loki:3100
+//     traces ──► otelcol.processor.batch ──► otelcol.exporter.otlp ──► Tempo:4317
+//     metrics ─► prometheus.remote_write ──────────────────────────► Prometheus:9090
+//
+// ============================================================================
+
+// ── OTLP Receiver ──────────────────────────────────────────────────────────
+// Accepts traces AND logs from the Java app's OTel agent.
+// The OTel agent sends to: http://alloy:4317 (gRPC) or http://alloy:4318 (HTTP)
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    // Route traces through the batch processor for efficiency
+    traces = [otelcol.processor.batch.default.input]
+    // Route logs directly to the Loki exporter
+    logs   = [otelcol.exporter.loki.default.input]
+    // We're not using OTLP metrics (using Prometheus scrape instead)
+  }
+}
+
+// ── Batch Processor ────────────────────────────────────────────────────────
+// Buffers spans and sends them in batches to Tempo.
+// Reduces network overhead and improves Tempo ingestion performance.
+otelcol.processor.batch "default" {
+  timeout          = "5s"
+  send_batch_size  = 256
+
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+// ── Trace Exporter → Tempo ─────────────────────────────────────────────────
+// Forwards batched spans to Tempo over OTLP/gRPC.
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+}
+
+// ── Log Exporter → Loki ────────────────────────────────────────────────────
+// Converts OTLP log records to Loki format and forwards.
+//
+// CORRELATION NOTE:
+// The OTLP log records from the OTel agent carry the same trace_id and span_id
+// as the traces. When Loki stores these logs, the trace_id is available as:
+//   1. A structured field in the log body (from MDC/logstash)
+//   2. A Loki label (alloy maps OTel resource attributes to labels)
+// This dual presence makes it easy to search logs by trace_id.
+otelcol.exporter.loki "default" {
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// ── Prometheus Scrape ──────────────────────────────────────────────────────
+// Scrapes the Spring Boot Actuator Prometheus endpoint.
+// The app exposes metrics at: http://app:8080/actuator/prometheus
+//
+// EXEMPLAR NOTE:
+// Alloy scrapes in OpenMetrics format (Accept: application/openmetrics-text)
+// which preserves exemplar data from the Prometheus exposition.
+// Exemplars look like:
+//   http_server_requests_seconds_bucket{...} 5 # {trace_id="abc123"} 0.045
+// The # {...} part is the exemplar — it links a metric observation to a trace.
+prometheus.scrape "app" {
+  targets = [
+    {"__address__" = "app:8080", "__metrics_path__" = "/actuator/prometheus"},
+  ]
+
+  forward_to      = [prometheus.remote_write.default.receiver]
+  scrape_interval = "15s"
+  scrape_timeout  = "10s"
+
+  // Request OpenMetrics format to preserve exemplars
+  params = {
+    "format" = ["openmetrics-text"],
+  }
+}
+
+// ── Prometheus Remote Write ────────────────────────────────────────────────
+// Sends scraped metrics to Prometheus (which has --web.enable-remote-write-receiver).
+prometheus.remote_write "default" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}

@@ -1,0 +1,108 @@
+apiVersion: 1
+
+# ============================================================================
+# Grafana Datasources with Correlation Configuration
+# ============================================================================
+#
+# This file is the "correlation glue" — it tells Grafana how to navigate
+# between metrics, logs, and traces using the shared trace_id field.
+#
+# CORRELATION FLOWS CONFIGURED HERE:
+#   Metric (exemplar) ──────────────────────────────────────► Trace (Tempo)
+#   Log (derived field) ────────────────────────────────────► Trace (Tempo)
+#   Trace (tracesToLogsV2) ─────────────────────────────────► Log (Loki)
+#   Trace (serviceMap) ─────────────────────────────────────► Metrics (Prometheus)
+#
+# ============================================================================
+
+datasources:
+
+  # ── Prometheus ─────────────────────────────────────────────────────────────
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      # Enable exemplar support.
+      # Exemplars are small metadata objects attached to metric observations.
+      # They carry a trace_id that links a metric spike to the exact trace.
+      exemplarTraceIdDestinations:
+        - name: trace_id          # The exemplar label key (matches what OTel agent uses)
+          datasourceUid: tempo    # UIDs must match the 'uid' field of the Tempo datasource
+
+  # ── Loki ───────────────────────────────────────────────────────────────────
+  - name: Loki
+    uid: loki
+    type: loki
+    url: http://loki:3100
+    jsonData:
+      # Derived Fields: scan log lines for a pattern and create a clickable link.
+      #
+      # HOW THIS WORKS:
+      # 1. Alloy forwards OTLP logs to Loki
+      # 2. The log body contains JSON with "trace_id": "abc123..."
+      # 3. Grafana scans each log line with matcherRegex
+      # 4. When a match is found, it creates a "TraceID" link button
+      # 5. Clicking the link queries Tempo with the extracted trace_id
+      derivedFields:
+        - name: TraceID
+          # This regex extracts the trace_id value from the JSON log body.
+          # It matches the pattern: "trace_id":"<capture group>"
+          matcherRegex: '"trace_id"\s*:\s*"(\w+)"'
+          # $${__value.raw} is replaced with the captured trace_id value
+          url: '$${__value.raw}'
+          # Link to Tempo datasource — this makes it a "Tempo link" not just a URL
+          datasourceUid: tempo
+
+  # ── Tempo ───────────────────────────────────────────────────────────────────
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    url: http://tempo:3200
+    jsonData:
+      # Link from a trace view to Loki logs for the same trace_id.
+      # This creates a "Logs" tab/button in the Trace Explorer.
+      #
+      # HOW THIS WORKS:
+      # 1. You open a trace in Tempo (e.g., from a Prometheus exemplar click)
+      # 2. Tempo shows a "Logs for this span" button
+      # 3. Clicking it queries Loki: {trace_id="<trace_id>"}
+      # 4. You see all log lines emitted during that trace
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: '-100ms'
+        spanEndTimeShift: '100ms'
+        tags:
+          # Map OTel resource attributes to Loki label matchers
+          - key: service.name
+            value: service_name
+        filterByTraceID: true
+        filterBySpanID: false
+
+      # Service graph: show service-to-service call map.
+      # Powered by Tempo's metrics_generator which writes span metrics to Prometheus.
+      serviceMap:
+        datasourceUid: prometheus
+
+      # Node graph: show a visual call tree for individual traces
+      nodeGraph:
+        enabled: true
+
+      # Search configuration
+      search:
+        hide: false
+
+      # Link from trace span to Prometheus metrics for that service + time window
+      tracesToMetrics:
+        datasourceUid: prometheus
+        tags:
+          - key: service.name
+            value: service
+        queries:
+          - name: 'Request rate'
+            query: 'rate(http_server_requests_seconds_count{service="$${__tags.service}"}[5m])'
+          - name: 'Error rate'
+            query: 'rate(http_server_requests_seconds_count{service="$${__tags.service}",outcome="SERVER_ERROR"}[5m])'
+          - name: 'P99 Latency'
+            query: 'histogram_quantile(0.99, rate(http_server_requests_seconds_bucket{service="$${__tags.service}"}[5m]))'

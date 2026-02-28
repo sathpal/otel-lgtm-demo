@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Logback configuration for structured JSON logging with OpenTelemetry trace context.
+
+  HOW TRACE CONTEXT GETS INTO LOGS:
+  ==================================
+  1. OTel Java Agent starts before the application
+  2. For every incoming HTTP request, the agent:
+     a. Creates a new span (or joins an existing one from propagation headers)
+     b. Calls MDC.put("trace_id", "<32-char hex>")
+     b. Calls MDC.put("span_id",  "<16-char hex>")
+     c. Calls MDC.put("trace_flags", "01")
+  3. logstash-logback-encoder serialises ALL MDC fields into each JSON log line
+  4. When the span ends, MDC is cleared
+
+  RESULT: Every log line contains trace_id and span_id.
+  This is the foundation of Log ↔ Trace correlation.
+-->
+<configuration>
+
+  <appender name="JSON_STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+      <!--
+        customFields adds static metadata to every log line.
+        service_name is used as the Loki label for filtering.
+      -->
+      <customFields>{"service_name":"order-service","environment":"local"}</customFields>
+
+      <!--
+        includeMdcKeyName tells the encoder to include ALL MDC keys.
+        The OTel agent will have populated:
+          - trace_id    (32 hex chars, W3C TraceContext format)
+          - span_id     (16 hex chars)
+          - trace_flags ("01" = sampled)
+      -->
+      <includeCallerData>false</includeCallerData>
+
+      <!--
+        Rename the default logback fields to match OTel semantic conventions.
+        This makes it easier to correlate with traces in Tempo.
+      -->
+      <fieldNames>
+        <timestamp>timestamp</timestamp>
+        <message>message</message>
+        <logger>logger_name</logger>
+        <thread>thread_name</thread>
+        <levelValue>[ignore]</levelValue>
+      </fieldNames>
+    </encoder>
+  </appender>
+
+  <root level="INFO">
+    <appender-ref ref="JSON_STDOUT"/>
+  </root>
+
+  <!-- Reduce noise from Spring internals -->
+  <logger name="org.springframework" level="WARN"/>
+  <logger name="org.apache.catalina" level="WARN"/>
+
+  <!-- Keep our application at INFO for detailed logs -->
+  <logger name="com.demo.telemetry" level="DEBUG"/>
+
+</configuration>

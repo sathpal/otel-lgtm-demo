@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.2.3</version>
+    <relativePath/>
+  </parent>
+
+  <groupId>com.demo</groupId>
+  <artifactId>telemetry-demo</artifactId>
+  <version>1.0.0</version>
+  <name>telemetry-demo</name>
+
+  <properties>
+    <java.version>21</java.version>
+  </properties>
+
+  <dependencies>
+    <!-- Web -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+
+    <!-- Actuator for /actuator/prometheus endpoint -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-actuator</artifactId>
+    </dependency>
+
+    <!-- Prometheus metrics registry -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-registry-prometheus</artifactId>
+    </dependency>
+
+    <!--
+      Micrometer Tracing bridge for OpenTelemetry.
+      This connects Micrometer's tracing API to the OTel API.
+      The OTel Java Agent provides the runtime implementation.
+
+      WHY THIS MATTERS FOR CORRELATION:
+      This enables Prometheus exemplars — when a metric (e.g., histogram bucket)
+      is recorded, Micrometer captures the current trace context (trace_id, span_id)
+      from the OTel API and embeds it as an exemplar in the Prometheus output.
+      Result: every metric observation can be linked back to the exact trace.
+    -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-tracing-bridge-otel</artifactId>
+    </dependency>
+
+    <!--
+      OpenTelemetry API only (NOT the SDK).
+      The OTel Java Agent provides the SDK at runtime.
+      We only need the API to:
+      1. Create manual spans (child spans for business operations)
+      2. Access current trace context in code
+    -->
+    <dependency>
+      <groupId>io.opentelemetry</groupId>
+      <artifactId>opentelemetry-api</artifactId>
+      <version>1.35.0</version>
+    </dependency>
+
+    <!--
+      JSON log encoder.
+      Converts Logback log events to JSON format.
+      Crucially: it includes ALL MDC fields in the JSON output.
+      The OTel agent automatically puts trace_id + span_id into MDC,
+      so every log line will have these correlation fields for free.
+    -->
+    <dependency>
+      <groupId>net.logstash.logback</groupId>
+      <artifactId>logstash-logback-encoder</artifactId>
+      <version>7.4</version>
+    </dependency>
+
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-maven-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+</project>

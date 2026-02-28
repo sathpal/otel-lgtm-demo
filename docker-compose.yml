@@ -1,0 +1,171 @@
+version: '3.8'
+
+# ============================================================================
+# LGTM + Alloy Telemetry Stack
+# ============================================================================
+#
+# Services:
+#   app        → Java Spring Boot order service (instrumented with OTel agent)
+#   alloy      → Grafana Alloy (unified collector: receives OTLP, scrapes metrics)
+#   loki       → Log storage and query
+#   tempo      → Trace storage and query
+#   prometheus → Metric storage and query (with exemplar support)
+#   grafana    → Visualization with correlation between all three signals
+#
+# Start: docker-compose up -d
+# Stop:  docker-compose down -v
+# Logs:  docker-compose logs -f app
+#
+# ============================================================================
+
+services:
+
+  # ── Java Application ─────────────────────────────────────────────────────
+  app:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: order-service
+    ports:
+      - "8080:8080"
+    environment:
+      # ── OTel Agent Configuration ──────────────────────────────────────────
+      # service.name: appears on all traces, logs, and metric labels.
+      # Must be consistent across all telemetry for correlation to work.
+      OTEL_SERVICE_NAME: order-service
+
+      # Send traces and logs to Alloy via OTLP/gRPC
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+      # Explicitly use gRPC protocol (port 4317 is the gRPC port)
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+
+      # Use OTLP for logs (Alloy will forward to Loki)
+      OTEL_LOGS_EXPORTER: otlp
+
+      # Disable OTLP metrics — we use Micrometer + Prometheus endpoint instead.
+      # This avoids double-counting and gives us exemplar support via Micrometer.
+      OTEL_METRICS_EXPORTER: none
+
+      # W3C TraceContext propagation (default, works with all OTel-instrumented services)
+      OTEL_PROPAGATORS: tracecontext,baggage
+
+      # Sample 100% of traces (for demo; use smaller rate in production)
+      OTEL_TRACES_SAMPLER: always_on
+
+      # Add resource attributes that appear on all telemetry
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment=local,service.version=1.0.0
+
+      # Instruct the OTel Logback auto-instrumentation to add trace context to MDC.
+      # This is ON by default, but listed here for clarity.
+      # MDC keys added: trace_id, span_id, trace_flags
+      OTEL_INSTRUMENTATION_LOGBACK_MDC_ADD_BAGGAGE: "false"
+
+      # Spring config
+      SPRING_APPLICATION_NAME: order-service
+    depends_on:
+      alloy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: on-failure
+
+  # ── Grafana Alloy (Collector) ─────────────────────────────────────────────
+  alloy:
+    image: grafana/alloy:v1.4.3
+    container_name: alloy
+    ports:
+      - "4317:4317"   # OTLP/gRPC receiver (traces + logs from app)
+      - "4318:4318"   # OTLP/HTTP receiver (alternative)
+      - "12345:12345" # Alloy UI and metrics
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+    depends_on:
+      - loki
+      - tempo
+      - prometheus
+    restart: on-failure
+
+  # ── Loki (Log Storage) ────────────────────────────────────────────────────
+  loki:
+    image: grafana/loki:3.2.1
+    container_name: loki
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./loki/config.yaml:/etc/loki/config.yaml
+      - loki-data:/loki
+    command: -config.file=/etc/loki/config.yaml
+    restart: on-failure
+
+  # ── Tempo (Trace Storage) ─────────────────────────────────────────────────
+  tempo:
+    image: grafana/tempo:2.6.1
+    container_name: tempo
+    ports:
+      - "3200:3200"   # Tempo HTTP API (Grafana connects here)
+      - "4317"        # OTLP/gRPC (internal, used by Alloy to forward traces)
+    volumes:
+      - ./tempo/config.yaml:/etc/tempo/config.yaml
+      - tempo-data:/var/tempo
+    command: -config.file=/etc/tempo/config.yaml
+    restart: on-failure
+
+  # ── Prometheus (Metric Storage) ───────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      # REQUIRED: Accept metric pushes from Alloy and Tempo metrics_generator
+      - --web.enable-remote-write-receiver
+      # REQUIRED: Store exemplar data (the trace_id links on metric observations)
+      - --enable-feature=exemplar-storage
+      # Enable native histograms for more accurate percentile calculations
+      - --enable-feature=native-histograms
+    restart: on-failure
+
+  # ── Grafana (Visualization) ───────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      # Allow anonymous access as Admin (no login required for local demo)
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      # Disable Grafana's own telemetry for demo cleanliness
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      # Feature flags for newer correlation features
+      GF_FEATURE_TOGGLES_ENABLE: "traceToMetrics,correlations"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - loki
+      - tempo
+      - prometheus
+    restart: on-failure
+
+volumes:
+  loki-data:
+  tempo-data:
+  prometheus-data:
+  grafana-data:
